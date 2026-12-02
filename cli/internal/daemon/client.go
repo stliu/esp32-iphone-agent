@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -59,6 +60,9 @@ func (c *Client) spawn() error {
 	}
 	defer logf.Close()
 	cmd := exec.Command(exe, "daemon")
+	if spec := os.Getenv(daemonStripEnvVar); strings.TrimSpace(spec) != "" {
+		cmd.Env = daemonSpawnEnv(os.Environ(), spec)
+	}
 	cmd.Stdout, cmd.Stderr = logf, logf
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
@@ -134,4 +138,57 @@ func (c *Client) StopRunning() bool {
 	conn.Close()
 	_, err = c.roundTrip(Request{Cmd: "stop"})
 	return err == nil
+}
+
+const daemonStripEnvVar = "ESP32AGENT_DAEMON_STRIP_ENV_PREFIXES"
+
+type envStripRule struct {
+	pattern string
+	prefix  bool
+}
+
+func parseDaemonStripEnvRules(spec string) []envStripRule {
+	var rules []envStripRule
+	for _, part := range strings.Split(spec, ",") {
+		item := strings.ToUpper(strings.TrimSpace(part))
+		if item == "" {
+			continue
+		}
+		rules = append(rules, envStripRule{
+			pattern: item,
+			prefix:  strings.HasSuffix(item, "_"),
+		})
+	}
+	return rules
+}
+
+// daemonSpawnEnv filters parent environment variables for a detached daemon child
+// using a comma-separated list of prefixes (ending with "_") and/or exact variable names.
+// When spec is empty, all variables are kept. Always returns a non-nil slice.
+func daemonSpawnEnv(env []string, spec string) []string {
+	rules := parseDaemonStripEnvRules(spec)
+	out := make([]string, 0, len(env))
+	if len(rules) == 0 {
+		return append(out, env...)
+	}
+	for _, entry := range env {
+		key, _, _ := strings.Cut(entry, "=")
+		upper := strings.ToUpper(key)
+		strip := false
+		for _, r := range rules {
+			if r.prefix {
+				if strings.HasPrefix(upper, r.pattern) {
+					strip = true
+					break
+				}
+			} else if upper == r.pattern {
+				strip = true
+				break
+			}
+		}
+		if !strip {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
