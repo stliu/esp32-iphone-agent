@@ -705,6 +705,9 @@ func (p *Pointer) Tap(ctx context.Context, x, y float64, aim, strict bool, count
 	if rot, ok := p.pen(); ok {
 		return p.penTap(ctx, x, y, rot, count)
 	}
+	if edgeClamped(x, y) {
+		defer func() { p.pos = nil }()
+	}
 	if err := p.Point(ctx, x, y, aim); err != nil && !(errors.Is(err, ErrAimNotFound) && !strict) {
 		return err
 	}
@@ -722,8 +725,13 @@ func (p *Pointer) LongPress(ctx context.Context, x, y float64, d time.Duration) 
 		if err := p.send(ctx, "abs %d %d", absX(x, y, rot), absY(x, y, rot)); err != nil {
 			return err
 		}
-	} else if err := p.Point(ctx, x, y, false); err != nil {
-		return err
+	} else {
+		if edgeClamped(x, y) {
+			defer func() { p.pos = nil }()
+		}
+		if err := p.Point(ctx, x, y, false); err != nil {
+			return err
+		}
 	}
 	if err := p.send(ctx, "press"); err != nil {
 		return err
@@ -960,6 +968,12 @@ func (p *Pointer) HomeSwipe(ctx context.Context) error {
 
 func clampUnit(v float64) float64 {
 	return math.Min(math.Max(v, 0), 1)
+}
+
+// edgeClamped reports coordinates at or beyond the screen edges and rounded bezel corners,
+// where iOS physically clamps or deflects the cursor so tracked p.pos can no longer be trusted.
+func edgeClamped(x, y float64) bool {
+	return x <= 0.03 || x >= 0.96 || y <= 0.03 || y >= 0.96
 }
 
 // dx, dy: mouse units from home for a target, less the origin home really leaves the pointer at.
