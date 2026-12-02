@@ -64,6 +64,8 @@ type Conn struct {
 	lastAction time.Time
 	lastShot   time.Time
 	shotSize   image.Point // dimensions of the last screenshot returned to a caller
+	usbShot    image.Image // set while the most recent screenshot source is USB
+	usbOnly    bool        // calibration is pinned to USB; Frame/Fresh must not read AirPlay
 	screenMu   sync.Mutex  // serialize screenshots and pointer operations
 
 	keyMu   sync.Mutex // held across the gap and the send of key/type commands

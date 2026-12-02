@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"log"
 	"net"
@@ -34,6 +35,7 @@ type Request struct {
 	Quality            int       `json:"quality,omitempty"`
 	Scale              float64   `json:"scale,omitempty"`
 	MaxSize            int       `json:"max_size,omitempty"`
+	USB                bool      `json:"usb,omitempty"`
 	PreserveCoordSpace bool      `json:"preserve_coord_space,omitempty"`
 	CoordSpace         string    `json:"coord_space,omitempty"`
 	Norm               bool      `json:"norm,omitempty"`
@@ -53,14 +55,16 @@ func ok(data any) Response    { return Response{Status: "ok", Data: data} }
 func fail(err error) Response { return Response{Status: "error", Error: err.Error()} }
 
 type Server struct {
-	Transport ble.Transport
-	Config    *config.Config
-	Dir       string
-	Version   string
-	Idle      time.Duration // exit after this long without requests (0 = never)
-	ScanTime  time.Duration
-	DialWiFi  func(ctx context.Context, ip string) (proto.Link, error) // the board's Wi-Fi link; nil: ble.DialWiFi
-	WiFiCheck time.Duration                                            // how often to try it (0: 2 s)
+	Transport  ble.Transport
+	Config     *config.Config
+	Dir        string
+	Version    string
+	Idle       time.Duration // exit after this long without requests (0 = never)
+	ScanTime   time.Duration
+	DialWiFi   func(ctx context.Context, ip string) (proto.Link, error) // the board's Wi-Fi link; nil: ble.DialWiFi
+	WiFiCheck  time.Duration                                            // how often to try it (0: 2 s)
+	USBScreens map[string]string                                        // paired board ID -> iPhone UDID
+	captureUSB func(context.Context, string) (image.Image, error)       // nil uses devicectl
 
 	mu     sync.Mutex
 	conns  map[string]*Conn
@@ -231,7 +235,7 @@ func (s *Server) Do(ctx context.Context, req Request) Response {
 		c.screenMu.Lock()
 		defer c.screenMu.Unlock()
 		reply, err := c.Send(ctx, req.Text)
-		c.pointer(s.Dir).Forget()
+		s.pointer(c).Forget()
 		if err != nil {
 			return fail(err)
 		}

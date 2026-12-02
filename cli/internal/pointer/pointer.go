@@ -42,6 +42,8 @@ const (
 	// FreshWait: how long a wiggle waits for a frame captured after it. Over BLE, video yields to commands, and a
 	// frame often took over a second: calibration with 1 s saw no pointer (2026-11-06).
 	FreshWait = 3 * time.Second
+	// slowRestLeast is the shortest slow USB capture that already outlasts the glide.
+	slowRestLeast = calRestLeast
 	// calRestLeast covers the ~1 s glide plus ~0.2 s of AirPlay delay. The coarse settle grid
 	// cannot see a pointer, so the rest of the wait is dotStill.
 	calRestLeast = 1400 * time.Millisecond
@@ -92,6 +94,15 @@ type Screen interface {
 	// Fresh returns the first frame captured after `since`, nil if none within timeout.
 	Fresh(ctx context.Context, since time.Time, timeout time.Duration) image.Image
 }
+
+// slowFrameScreen is a source whose one Fresh takes about as long as the glide
+// (e.g. USB devicectl shots). Fast streaming sources like AirPlay keep the blind rest.
+type slowFrameScreen interface {
+	SlowFrame() bool
+}
+
+// restClock times a slow capture; tests advance it inside Fresh.
+var restClock = time.Now
 
 type Span struct{ W, H int }
 
@@ -482,24 +493,42 @@ func (p *Pointer) findPointer(ctx context.Context) (Point, bool, error) {
 	if err := p.waitUntilPointerRests(ctx); err != nil {
 		return Point{}, false, err
 	}
+	slow := p.slowFrames()
+	if slow {
+		// The rest shot is a stretch with no pointer motion, during which AssistiveTouch
+		// can fade the disc. Wake it in place before the before/after/back triplet.
+		if err := p.wakeDisc(ctx); err != nil {
+			return Point{}, false, err
+		}
+	}
 	before := p.screen.Frame()
+	if slow {
+		before = p.screen.Fresh(ctx, time.Now(), FreshWait)
+		if before == nil {
+			return Point{}, false, nil
+		}
+	}
 	if err := p.send(ctx, "move %d 0", Nudge); err != nil {
 		return Point{}, false, err
 	}
-	if err := p.Sleep(ctx, calProbeRest); err != nil {
-		return Point{}, false, err
+	if !slow {
+		if err := p.Sleep(ctx, calProbeRest); err != nil {
+			return Point{}, false, err
+		}
 	}
 	sent := time.Now()
 	after := p.screen.Fresh(ctx, sent, FreshWait)
-	if after != nil {
+	if after != nil && !slow {
 		p.screen.Settled(ctx, 150*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond)
 		after = p.screen.Frame()
 	}
 	if err := p.send(ctx, "move -%d 0", Nudge); err != nil {
 		return Point{}, false, err
 	}
-	if err := p.Sleep(ctx, calProbeRest); err != nil {
-		return Point{}, false, err
+	if !slow {
+		if err := p.Sleep(ctx, calProbeRest); err != nil {
+			return Point{}, false, err
+		}
 	}
 	sent = time.Now()
 	// No return frame: do not fall back to a two-frame diff. That accepted a clock tick,
@@ -507,7 +536,9 @@ func (p *Pointer) findPointer(ctx context.Context) (Point, bool, error) {
 	if after == nil || p.screen.Fresh(ctx, sent, FreshWait) == nil {
 		return Point{}, false, nil
 	}
-	p.screen.Settled(ctx, 150*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond)
+	if !slow {
+		p.screen.Settled(ctx, 150*time.Millisecond, 100*time.Millisecond, 600*time.Millisecond)
+	}
 	back := p.screen.Frame()
 	if drifted(before, back) {
 		return Point{}, false, nil
@@ -519,9 +550,26 @@ func (p *Pointer) findPointer(ctx context.Context) (Point, bool, error) {
 	return pt, true, nil
 }
 
+// wakeDisc wakes AssistiveTouch in place without moving the calibration stop.
+func (p *Pointer) wakeDisc(ctx context.Context) error {
+	if err := p.send(ctx, "move %d 0", Nudge); err != nil {
+		return err
+	}
+	return p.send(ctx, "move -%d 0", Nudge)
+}
+
+func (p *Pointer) slowFrames() bool {
+	s, ok := p.screen.(slowFrameScreen)
+	return ok && s.SlowFrame()
+}
+
 // waitUntilPointerRests sleeps through the glide, then until two frames a gap apart show no
 // pointer-scale motion. After calRestMost it measures anyway; a before/back drift is still rejected.
+// A slow capture source skips the blind rest when the capture itself outlasted the glide.
 func (p *Pointer) waitUntilPointerRests(ctx context.Context) error {
+	if p.slowFrames() {
+		return p.waitUntilSlowPointerRests(ctx)
+	}
 	start := time.Now()
 	if err := p.Sleep(ctx, calRestLeast); err != nil {
 		return err
@@ -540,6 +588,30 @@ func (p *Pointer) waitUntilPointerRests(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+// waitUntilSlowPointerRests lets one slow USB capture stand in for the glide wait so
+// stacked sleeps and extra captures do not leave the disc idle long enough to auto-hide.
+func (p *Pointer) waitUntilSlowPointerRests(ctx context.Context) error {
+	start := restClock()
+	first := p.screen.Fresh(ctx, restClock(), FreshWait)
+	spent := restClock().Sub(start)
+	if spent >= slowRestLeast || first == nil {
+		if spent >= slowRestLeast {
+			p.Log(fmt.Sprintf("calibration: slow frame %dms covered the glide", spent.Milliseconds()))
+		}
+		return nil
+	}
+	if err := p.Sleep(ctx, slowRestLeast-spent); err != nil {
+		return err
+	}
+	if err := p.Sleep(ctx, calRestGap); err != nil {
+		return err
+	}
+	if !dotStill(first, p.screen.Fresh(ctx, restClock(), FreshWait)) {
+		p.Log("calibration: pointer still moving; measuring anyway")
+	}
+	return nil
 }
 
 // FinishCalibration: x, y is where the pointer ended up after `home` + `move 200 200` (one point).
@@ -665,24 +737,29 @@ func (p *Pointer) measure(ctx context.Context, x, y float64) (Point, bool, error
 	if x >= 0.9 { // stay clear of the screen edge
 		nudge = -Nudge
 	}
+	slow := p.slowFrames()
 	before := p.screen.Frame()
 	if err := p.send(ctx, "move %d 0", nudge); err != nil {
 		return Point{}, false, err
 	}
-	if err := p.Sleep(ctx, aimProbeRest); err != nil {
-		return Point{}, false, err
+	if !slow {
+		if err := p.Sleep(ctx, aimProbeRest); err != nil {
+			return Point{}, false, err
+		}
 	}
 	sent := time.Now()
 	after := p.screen.Fresh(ctx, sent, 1500*time.Millisecond)
-	if after != nil {
+	if after != nil && !slow {
 		p.screen.Settled(ctx, 100*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond)
 		after = p.screen.Frame()
 	}
 	if err := p.send(ctx, "move %d 0", -nudge); err != nil {
 		return Point{}, false, err
 	}
-	if err := p.Sleep(ctx, aimProbeRest); err != nil {
-		return Point{}, false, err
+	if !slow {
+		if err := p.Sleep(ctx, aimProbeRest); err != nil {
+			return Point{}, false, err
+		}
 	}
 	sentBack := time.Now()
 	// Require a verified return frame: a two-frame diff accepted a still-gliding pointer or
@@ -690,7 +767,9 @@ func (p *Pointer) measure(ctx context.Context, x, y float64) (Point, bool, error
 	if after == nil || p.screen.Fresh(ctx, sentBack, 1500*time.Millisecond) == nil {
 		return Point{}, false, nil
 	}
-	p.screen.Settled(ctx, 100*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond)
+	if !slow {
+		p.screen.Settled(ctx, 100*time.Millisecond, 50*time.Millisecond, 400*time.Millisecond)
+	}
 	back := p.screen.Frame()
 	if drifted(before, back) {
 		return Point{}, false, nil
@@ -1070,14 +1149,9 @@ func (p *Pointer) GoHome(ctx context.Context) error {
 	tries := []func() error{
 		func() error { return p.send(ctx, "homescreen") },
 		func() error { return p.Key(ctx, "cmd+h") },
-		func() error {
-			if !p.Calibrated() {
-				if err := p.Calibrate(ctx); err != nil {
-					return err
-				}
-			}
-			return p.HomeSwipe(ctx)
-		},
+	}
+	if p.Calibrated() {
+		tries = append(tries, func() error { return p.HomeSwipe(ctx) })
 	}
 	var last error
 	for i, try := range tries {
@@ -1086,8 +1160,10 @@ func (p *Pointer) GoHome(ctx context.Context) error {
 		if err != nil && strings.HasPrefix(err.Error(), "busy") {
 			return err
 		}
-		if err == nil && before == nil && i != 1 {
-			return nil // no video to check against: trust the Home key, and after Cmd+H still flick (as before)
+		// No picture: trust the Home key. Cmd+H still falls through to the swipe when calibrated,
+		// because iOS has ignored that chord. Uncalibrated, Cmd+H is the last pointer-free attempt.
+		if err == nil && before == nil && (i != 1 || !p.Calibrated()) {
+			return nil
 		}
 		if err == nil && before != nil && p.changedSince(ctx, before, sent) {
 			return nil

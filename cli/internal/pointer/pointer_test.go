@@ -1522,3 +1522,112 @@ func TestFindPointerAndAimWaitOutAirPlayNudgeGlide(t *testing.T) {
 		t.Fatalf("aim missed rested pointer on lagged AirPlay screen: %v", logs)
 	}
 }
+
+// slowScreen is a USB-like source whose Fresh advances a synthetic clock by capture.
+type slowScreen struct {
+	d       *fakeDevice
+	capture time.Duration
+	at      time.Time
+	freshN  int
+}
+
+func (s *slowScreen) SlowFrame() bool { return true }
+func (s *slowScreen) Live() bool      { return true }
+func (s *slowScreen) Settled(context.Context, time.Duration, time.Duration, time.Duration) {
+	panic("slow frame source must not take a settle shot")
+}
+func (s *slowScreen) Frame() image.Image { return s.image() }
+func (s *slowScreen) Fresh(context.Context, time.Time, time.Duration) image.Image {
+	s.freshN++
+	s.at = s.at.Add(s.capture)
+	return s.image()
+}
+func (s *slowScreen) image() image.Image {
+	s.d.mu.Lock()
+	x, y := s.d.x, s.d.y
+	s.d.mu.Unlock()
+	return frame((0.01+float64(x)/410)*W, (0.005+float64(y)/870)*H)
+}
+
+func useRestClock(t *testing.T, screen *slowScreen) {
+	t.Helper()
+	screen.at = time.Unix(1_700_000_000, 0)
+	prev := restClock
+	restClock = func() time.Time { return screen.at }
+	t.Cleanup(func() { restClock = prev })
+}
+
+func TestSlowCaptureSkipsTheBlindRestAndWakesInPlace(t *testing.T) {
+	d := &fakeDevice{}
+	screen := &slowScreen{d: d, capture: 1600 * time.Millisecond}
+	p := newPointer(t, d, screen)
+	p.Sleep = func(context.Context, time.Duration) error {
+		t.Fatal("a capture longer than the glide still slept")
+		return nil
+	}
+	var logs []string
+	p.Log = func(msg string) { logs = append(logs, msg) }
+	useRestClock(t, screen)
+	if err := p.Calibrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(float64(p.Span.W-410)) > 12 || math.Abs(float64(p.Span.H-870)) > 25 {
+		t.Fatalf("span %+v", p.Span)
+	}
+	text := strings.Join(logs, "\n")
+	if strings.Count(text, "covered the glide") != 2 || !strings.Contains(text, "1600ms") {
+		t.Fatalf("log %q", text)
+	}
+	var probes []string
+	for _, line := range d.sent {
+		if line == "move 12 0" || line == "move -12 0" {
+			probes = append(probes, line)
+		}
+	}
+	if strings.Join(probes, ",") != "move 12 0,move -12 0,move 12 0,move -12 0,move 12 0,move -12 0,move 12 0,move -12 0" {
+		t.Fatalf("wake/probe %v", probes)
+	}
+	// rest, before, after, back — two stops. No second still-frame, no settle shot.
+	if screen.freshN != 8 {
+		t.Fatalf("fresh calls %d", screen.freshN)
+	}
+}
+
+func TestShortSlowCaptureStillWaitsOutTheGlide(t *testing.T) {
+	d := &fakeDevice{}
+	const capture = 200 * time.Millisecond
+	screen := &slowScreen{d: d, capture: capture}
+	p := newPointer(t, d, screen)
+	var slept []time.Duration
+	p.Sleep = func(_ context.Context, dt time.Duration) error {
+		slept = append(slept, dt)
+		return nil
+	}
+	useRestClock(t, screen)
+	if err := p.Calibrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []time.Duration{calRestLeast - capture, calRestGap, calRestLeast - capture, calRestGap}
+	if len(slept) != len(want) {
+		t.Fatalf("slept %v", slept)
+	}
+	for i, dt := range want {
+		if slept[i] != dt {
+			t.Fatalf("slept %v", slept)
+		}
+	}
+	if screen.freshN != 10 { // rest, confirm, before, after, back, twice
+		t.Fatalf("fresh calls %d", screen.freshN)
+	}
+}
+
+func TestGoHomeDoesNotCalibrateWhenUncalibrated(t *testing.T) {
+	d := &fakeDevice{fail: map[string]bool{"homescreen": true}}
+	p := newPointer(t, d, nil)
+	if err := p.GoHome(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(d.sent, ",") != "homescreen,key cmd+h" {
+		t.Fatalf("uncalibrated GoHome sent %v", d.sent)
+	}
+}

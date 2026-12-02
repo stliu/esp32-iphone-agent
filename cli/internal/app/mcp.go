@@ -49,6 +49,7 @@ var (
 			"format":               map[string]any{"type": "string", "enum": []string{"png", "jpeg"}},
 			"quality":              map[string]any{"type": "integer", "description": "JPEG quality 1-100 (default 90)"},
 			"max_size":             map[string]any{"type": "integer", "description": "max(width, height) in pixels (0: full size)"},
+			"usb":                  map[string]any{"type": "boolean", "description": "capture lossless screen over USB devicectl"},
 			"preserve_coord_space": map[string]any{"type": "boolean", "description": "do not overwrite the active tap/swipe coordinate space"},
 		})},
 		{"tap", "Tap at x, y (screenshot pixels by default, or coord_space / norm). The reply says verified false unless aim checked the pointer's position first.", schema([]string{"x", "y"}, map[string]any{"x": numProp, "y": numProp,
@@ -162,7 +163,7 @@ func (a *App) callTool(name string, args map[string]any) map[string]any {
 	case "screenshot":
 		req.Cmd = "screenshot"
 		req.Format, req.Quality, req.MaxSize = s("format"), int(f("quality")), int(f("max_size"))
-		req.PreserveCoordSpace = b("preserve_coord_space")
+		req.USB, req.PreserveCoordSpace = b("usb"), b("preserve_coord_space")
 	case "tap", "longpress":
 		req.Cmd, req.Pts, req.Ms, req.Count = name, []float64{f("x"), f("y")}, int(f("duration_ms")), int(f("count"))
 		req.Aim, req.Strict = name == "tap" && b("aim"), name == "tap" && b("strict")
@@ -214,19 +215,23 @@ func (a *App) callTool(name string, args map[string]any) map[string]any {
 	}
 	if name == "screenshot" {
 		var d struct {
-			Format, Data, Warning string
-			Width, Height         int
-			CoordSpacePreserved   bool `json:"coord_space_preserved"`
-			CoordWidth            int  `json:"coord_width"`
-			CoordHeight           int  `json:"coord_height"`
+			Format, Data, Source, Warning string
+			Width, Height                 int
+			CoordSpacePreserved           bool `json:"coord_space_preserved"`
+			CoordWidth                    int  `json:"coord_width"`
+			CoordHeight                   int  `json:"coord_height"`
 		}
 		json.Unmarshal(r.Raw, &d)
-		text := fmt.Sprintf("%dx%d screenshot; tap coordinates are pixels of this image", d.Width, d.Height)
+		srcSuffix := ""
+		if d.Source != "" {
+			srcSuffix = " (" + d.Source + ")"
+		}
+		text := fmt.Sprintf("%dx%d screenshot%s; tap coordinates are pixels of this image", d.Width, d.Height, srcSuffix)
 		if d.CoordSpacePreserved {
 			if d.CoordWidth > 0 && d.CoordHeight > 0 {
-				text = fmt.Sprintf("%dx%d screenshot (coord space preserved at %dx%d)", d.Width, d.Height, d.CoordWidth, d.CoordHeight)
+				text = fmt.Sprintf("%dx%d screenshot%s (coord space preserved at %dx%d)", d.Width, d.Height, srcSuffix, d.CoordWidth, d.CoordHeight)
 			} else {
-				text = fmt.Sprintf("%dx%d screenshot (coord space preserved)", d.Width, d.Height)
+				text = fmt.Sprintf("%dx%d screenshot%s (coord space preserved)", d.Width, d.Height, srcSuffix)
 			}
 		}
 		if d.Warning != "" {

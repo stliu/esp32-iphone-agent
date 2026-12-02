@@ -147,7 +147,7 @@ func encode(img image.Image, format string, quality int, scale float64, maxSize 
 func (s *Server) screenshot(ctx context.Context, c *Conn, req Request) Response {
 	c.screenMu.Lock()
 	defer c.screenMu.Unlock()
-	img, err := s.frame(ctx, c)
+	img, source, err := s.screenshotFrame(ctx, c, req.USB)
 	if err != nil {
 		return fail(err)
 	}
@@ -161,12 +161,24 @@ func (s *Server) screenshot(ctx context.Context, c *Conn, req Request) Response 
 	}
 	if !req.PreserveCoordSpace {
 		c.mu.Lock()
-		c.shotSize = r.Size()
+		c.shotSize, c.usbShot = r.Size(), nil
+		if source == "usb" {
+			c.usbShot = img
+		}
 		c.mu.Unlock()
+	} else if source == "usb" {
+		st, _ := c.Status()
+		if !airplayUsable(st) {
+			c.mu.Lock()
+			if c.usbShot == nil {
+				c.usbShot = img
+			}
+			c.mu.Unlock()
+		}
 	}
 	s.recordShot(img, r.Dx(), r.Dy())
 	out := map[string]any{"format": format, "data": base64.StdEncoding.EncodeToString(data),
-		"width": r.Dx(), "height": r.Dy(), "device": c.ID}
+		"width": r.Dx(), "height": r.Dy(), "device": c.ID, "source": source}
 	if req.PreserveCoordSpace {
 		out["coord_space_preserved"] = true
 		if cw, ch, szErr := c.size(); szErr == nil {
@@ -174,16 +186,96 @@ func (s *Server) screenshot(ctx context.Context, c *Conn, req Request) Response 
 			out["coord_height"] = int(math.Round(ch))
 		}
 	}
-	if age, stale := c.stalledNow(); stale { // marked, not refused: the last picture is still the best there is
-		out["stale"], out["video_age_ms"], out["warning"] = true, age.Milliseconds(), staleVideo(age).Error()
+	if source == "airplay" {
+		if age, stale := c.stalledNow(); stale { // marked, not refused: the last picture is still the best there is
+			out["stale"], out["video_age_ms"], out["warning"] = true, age.Milliseconds(), staleVideo(age).Error()
+		}
 	}
 	return ok(out)
+}
+
+func (s *Server) screenshotFrame(ctx context.Context, c *Conn, forceUSB bool) (image.Image, string, error) {
+	hasUSB := s.USBScreens[c.ID] != ""
+	if forceUSB {
+		if !hasUSB {
+			return nil, "", errors.New("no USB screenshot device configured for this board")
+		}
+		img, err := s.captureAfterAction(ctx, c)
+		return img, "usb", err
+	}
+	if !hasUSB || c.android() {
+		img, err := s.frame(ctx, c)
+		return img, "airplay", err
+	}
+	img, err := s.freshAirPlay(ctx, c)
+	if err == nil {
+		return img, "airplay", nil
+	}
+	if ctx.Err() != nil {
+		return nil, "", ctx.Err()
+	}
+	img, usbErr := s.captureAfterAction(ctx, c)
+	if usbErr != nil {
+		return nil, "", fmt.Errorf("%v; USB screenshot failed: %w", err, usbErr)
+	}
+	log.Printf("%s: screenshot used USB (%v)", c.ID, err)
+	return img, "usb", nil
+}
+
+func (s *Server) captureAfterAction(ctx context.Context, c *Conn) (image.Image, error) {
+	c.mu.Lock()
+	wait := time.Until(c.lastAction.Add(pointer.SettleLag))
+	c.mu.Unlock()
+	if wait > 0 {
+		if err := sleepCtx(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+	return s.usbScreenshot(ctx, c.ID)
+}
+
+func (s *Server) freshAirPlay(ctx context.Context, c *Conn) (image.Image, error) {
+	videoCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if _, err := s.frame(videoCtx, c); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	since := c.lastAction
+	c.mu.Unlock()
+	cutoff := time.Now().Add(-3 * time.Second)
+	if acted := since.Add(pointer.SettleLag); acted.After(cutoff) {
+		cutoff = acted
+	}
+	fresh := c.Fresh(videoCtx, cutoff, time.Second)
+	if fresh == nil {
+		return nil, errors.New("AirPlay has no fresh screen frame")
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	st, _ := c.Status()
+	if num(st["fz"]) == 1 {
+		return nil, errFrozen
+	}
+	if st["ap"] != "streaming" {
+		return nil, errMirroring
+	}
+	return fresh, nil
 }
 
 // pointer is the calibrated pointer for the phone mirroring now (status src): each phone has its own calibration
 // on this board (#194: one made on an iPhone 12 was used on an iPhone 17 Pro). While the phone is not known, the
 // board's own file from before (CLI 0.1.4) is used, and the first phone seen takes it over.
+func (s *Server) pointer(c *Conn) *pointer.Pointer {
+	return c.pointerWith(s.Dir, pointerScreen{Conn: c, server: s})
+}
+
 func (c *Conn) pointer(dir string) *pointer.Pointer {
+	return c.pointerWith(dir, c)
+}
+
+func (c *Conn) pointerWith(dir string, screen pointer.Screen) *pointer.Pointer {
 	st, _ := c.Status()
 	phone, _ := st["src"].(string)
 	// under mu: Span, not Calibrated (which asks c.pen, which reads the status under mu)
@@ -195,7 +287,7 @@ func (c *Conn) pointer(dir string) *pointer.Pointer {
 		if phone != "" {
 			file = config.PhoneCalibrationPath(dir, c.ID, phone)
 		}
-		p := pointer.New(device{c}, c, file)
+		p := pointer.New(device{c}, screen, file)
 		p.Phone = phone
 		p.Log = func(s string) { log.Printf("%s: %s", c.ID, s) }
 		p.BoardPace = c.boardPace
@@ -267,8 +359,57 @@ const airplayCalibratePrewakeSettle = 350 * time.Millisecond
 // prewakeAirPlayPointer sends an initial BLE mouse home and brief settle before Calibrate
 // when using AirPlay. After idle periods, keyboard shortcuts or external app launches do not
 // send BLE HID mouse reports, leaving AssistiveTouch auto-hidden until woken.
+// airplayUsable reports a live, unfrozen mirror. A frozen GOP (fz=1) returns the same frame
+// for before and after and cannot be used as a calibration source.
+func airplayUsable(st map[string]any) bool {
+	return st["ap"] == "streaming" && num(st["fz"]) != 1
+}
+
+// pinCalibrationScreen chooses one source for the whole fit. A frozen or down AirPlay
+// mirror with USB configured stays on USB for every before/after/back shot.
+func (s *Server) pinCalibrationScreen(ctx context.Context, c *Conn) error {
+	st, _ := c.Status()
+	if airplayUsable(st) {
+		c.mu.Lock()
+		c.usbOnly = false
+		c.usbShot = nil
+		c.mu.Unlock()
+		if err := s.videoState(ctx, c); err != nil {
+			return err
+		}
+		_, err := s.frame(ctx, c)
+		return err
+	}
+	if s.USBScreens[c.ID] == "" || c.android() {
+		if err := s.videoState(ctx, c); err != nil {
+			return err
+		}
+		_, err := s.frame(ctx, c)
+		return err
+	}
+	if usb, ok := st["usb"].(string); ok && usb != "ok" {
+		return fmt.Errorf("USB screenshot unavailable (%s)", usb)
+	}
+	img, err := s.usbScreenshot(ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.usbOnly = true
+	c.usbShot = img
+	c.mu.Unlock()
+	log.Printf("%s: calibration using USB screenshots (AirPlay %v fz=%v)", c.ID, st["ap"], st["fz"])
+	return nil
+}
+
 func (s *Server) prewakeAirPlayPointer(ctx context.Context, c *Conn) error {
 	if c.android() {
+		return nil
+	}
+	c.mu.Lock()
+	usbOnly := c.usbOnly
+	c.mu.Unlock()
+	if usbOnly {
 		return nil
 	}
 	if _, err := c.Send(ctx, "home"); err != nil {
@@ -280,13 +421,15 @@ func (s *Server) prewakeAirPlayPointer(ctx context.Context, c *Conn) error {
 func (s *Server) calibrate(ctx context.Context, c *Conn) Response {
 	c.screenMu.Lock()
 	defer c.screenMu.Unlock()
-	if err := s.videoState(ctx, c); err != nil {
+	defer func() {
+		c.mu.Lock()
+		c.usbOnly = false
+		c.mu.Unlock()
+	}()
+	if err := s.pinCalibrationScreen(ctx, c); err != nil {
 		return fail(err)
 	}
-	if _, err := s.frame(ctx, c); err != nil {
-		return fail(err)
-	}
-	p := c.pointer(s.Dir)
+	p := s.pointer(c)
 	if _, pen := c.pen(); pen {
 		return ok(map[string]any{"pen": true, "message": "the Android pen lands where it points: nothing to calibrate"})
 	}
@@ -427,7 +570,7 @@ func (s *Server) io(ctx context.Context, c *Conn, req Request) Response {
 	err := func() error {
 		switch req.Cmd {
 		case "text":
-			p = c.pointer(s.Dir)
+			p = s.pointer(c)
 			typed, err := "", error(nil)
 			for rest := pointer.Typeable(req.Text); rest != "" && err == nil; {
 				n := min(len(rest), textChunk)
@@ -443,14 +586,14 @@ func (s *Server) io(ctx context.Context, c *Conn, req Request) Response {
 			acted = typed != ""
 			return err
 		case "keys":
-			p = c.pointer(s.Dir)
+			p = s.pointer(c)
 			acted = true
 			return p.Key(ctx, strings.ToLower(req.Text))
 		case "button":
 			if !strings.EqualFold(req.Text, "HOME") {
 				return fmt.Errorf("button %s not supported on ESP32 Agent (only HOME)", req.Text)
 			}
-			p = c.pointer(s.Dir)
+			p = s.pointer(c)
 			acted = true
 			return p.GoHome(ctx)
 		}
@@ -461,14 +604,21 @@ func (s *Server) io(ctx context.Context, c *Conn, req Request) Response {
 		if err := validatePointsInBasis(req.Cmd, req.Pts, basis); err != nil {
 			return err
 		}
-		p = c.pointer(s.Dir)
+		p = s.pointer(c)
 		// Calibrate again when the calibration no longer fits (the app's rules), if the screen can be seen; without
 		// it an existing calibration is still the best there is. All cheap checks: no wait on a normal tap.
 		if why := p.Stale(); why != "" {
-			if verr := s.videoState(ctx, c); verr == nil {
+			hasUSB := (pointerScreen{Conn: c, server: s}).usbFrame() != nil
+			var verr error
+			if !hasUSB {
+				verr = s.videoState(ctx, c)
+			}
+			if verr == nil {
 				p.Log("pointer: calibrating: " + why)
-				if err := s.prewakeAirPlayPointer(ctx, c); err != nil {
-					return err
+				if !hasUSB {
+					if err := s.prewakeAirPlayPointer(ctx, c); err != nil {
+						return err
+					}
 				}
 				started := time.Now()
 				if err := p.Calibrate(ctx); err != nil {

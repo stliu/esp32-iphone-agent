@@ -29,7 +29,7 @@ const usage = `esp32agent: see and drive an iPhone through an ESP32 Agent board,
 
   devices                          boards nearby
   pair | unpair                    pair this computer (within 3 min of plugging the board in)
-  screenshot [--format png|jpeg] [--quality N] [--scale F] [--max-size N] [--output PATH|-] [--preserve-coord-space]
+  screenshot [--format png|jpeg] [--quality N] [--scale F] [--max-size N] [--output PATH|-] [--usb] [--preserve-coord-space]
   io tap X,Y [--aim [--strict]] [--count N] [--coord-space WxH | --norm]   screenshot pixels by default, WxH, or 0..1000
   io longpress X,Y [--duration MS] [--coord-space WxH | --norm]
   io swipe X1,Y1,X2,Y2 [--coord-space WxH | --norm]
@@ -297,6 +297,7 @@ func (a *App) screenshot(fs *flag.FlagSet, dev *string, args []string) int {
 	scale := fs.Float64("scale", 1, "0-1")
 	maxSize := fs.Int("max-size", 0, "max(width, height) in pixels")
 	output := fs.String("output", "", "file, directory/, or - for stdout")
+	usb := fs.Bool("usb", false, "use the configured USB screenshot source")
 	preserveCoord := fs.Bool("preserve-coord-space", false, "do not update the active click coordinate space")
 	if _, err := parse(fs, args); err != nil {
 		return a.fail(err)
@@ -305,20 +306,20 @@ func (a *App) screenshot(fs *flag.FlagSet, dev *string, args []string) int {
 		*format = "jpeg"
 	}
 	line, err := a.Client.Call(daemon.Request{Cmd: "screenshot", Device: *dev, Format: *format, Quality: *quality,
-		Scale: *scale, MaxSize: *maxSize, PreserveCoordSpace: *preserveCoord})
+		Scale: *scale, MaxSize: *maxSize, USB: *usb, PreserveCoordSpace: *preserveCoord})
 	if err != nil {
 		return a.fail(err)
 	}
 	var r struct {
 		daemon.Response
 		Data struct {
-			Format, Data, Device string
-			Width, Height        int
-			CoordSpacePreserved  bool `json:"coord_space_preserved"`
-			CoordWidth           int  `json:"coord_width"`
-			CoordHeight          int  `json:"coord_height"`
-			Warning              string
-			VideoAgeMs           int64 `json:"video_age_ms"`
+			Format, Data, Device, Source string
+			Width, Height                int
+			CoordSpacePreserved          bool `json:"coord_space_preserved"`
+			CoordWidth                   int  `json:"coord_width"`
+			CoordHeight                  int  `json:"coord_height"`
+			Warning                      string
+			VideoAgeMs                   int64 `json:"video_age_ms"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(line, &r); err != nil {
@@ -343,6 +344,9 @@ func (a *App) screenshot(fs *flag.FlagSet, dev *string, args []string) int {
 		return a.fail(err)
 	}
 	out := map[string]any{"format": r.Data.Format, "filePath": path, "width": r.Data.Width, "height": r.Data.Height}
+	if r.Data.Source != "" {
+		out["source"] = r.Data.Source
+	}
 	if r.Data.CoordSpacePreserved {
 		out["coord_space_preserved"] = true
 		if r.Data.CoordWidth > 0 && r.Data.CoordHeight > 0 {
@@ -389,6 +393,10 @@ func (a *App) daemon(idle time.Duration) int {
 	if err != nil {
 		return a.fail(err)
 	}
+	usbScreens, err := loadUSBScreens(a.Dir)
+	if err != nil {
+		return a.fail(err)
+	}
 	l, err := daemon.Listen(a.Dir)
 	if err != nil {
 		return a.fail(err)
@@ -397,7 +405,7 @@ func (a *App) daemon(idle time.Duration) int {
 	defer stopSignals()
 	log.SetFlags(log.LstdFlags)
 	log.Printf("esp32agent %s daemon on %s", Version, daemon.SocketPath(a.Dir))
-	s := &daemon.Server{Transport: ble.Default(), Config: cfg, Dir: a.Dir, Version: Version, Idle: idle}
+	s := &daemon.Server{Transport: ble.Default(), Config: cfg, Dir: a.Dir, Version: Version, Idle: idle, USBScreens: usbScreens}
 	if err := s.ServeContext(ctx, l); err != nil {
 		log.Print(err)
 		return 1
@@ -407,4 +415,19 @@ func (a *App) daemon(idle time.Duration) int {
 	}
 	os.Remove(daemon.SocketPath(a.Dir))
 	return 0
+}
+
+func loadUSBScreens(dir string) (map[string]string, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "usb-screens.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var screens map[string]string
+	if err := json.Unmarshal(raw, &screens); err != nil {
+		return nil, fmt.Errorf("usb-screens.json: %w", err)
+	}
+	return screens, nil
 }

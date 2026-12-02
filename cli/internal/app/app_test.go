@@ -426,3 +426,25 @@ func TestCLIScreenshotPreserveCoordSpaceJSON(t *testing.T) {
 		t.Fatalf("mcp preserve screenshot mismatch: %.300s", mcpBuf.String())
 	}
 }
+
+func TestLoadUSBScreens(t *testing.T) {
+	dir := t.TempDir()
+	got, err := loadUSBScreens(dir)
+	if err != nil || got != nil {
+		t.Fatalf("missing file: got=%v err=%v", got, err)
+	}
+	cfgPath := filepath.Join(dir, "usb-screens.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"246f28aa6ad5":"test-udid-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = loadUSBScreens(dir)
+	if err != nil || got["246f28aa6ad5"] != "test-udid-1" {
+		t.Fatalf("valid file: got=%v err=%v", got, err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{bad`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadUSBScreens(dir); err == nil {
+		t.Fatal("expected error for malformed usb-screens.json")
+	}
+}
